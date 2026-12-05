@@ -24,12 +24,12 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: Install dependencies
         run: npm ci
       - name: Expo prebuild (Android)
@@ -39,7 +39,7 @@ jobs:
         run: ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
         env:
           EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: app-android
           path: android/app/build/outputs/apk/release/app-release.apk
@@ -49,8 +49,8 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
       - name: Install dependencies
         run: npm ci
@@ -76,7 +76,7 @@ jobs:
           APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
           mkdir -p ../build-out
           tar -czf ../build-out/app.tgz -C "$(dirname "$APP")" "$(basename "$APP")"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with: { name: app-ios, path: build-out/app.tgz, retention-days: 1 }
 
   check-android:
@@ -93,11 +93,11 @@ jobs:
       CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
       - run: bash .github/qa/install-agent.sh
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with: { name: app-android, path: build-in }
       - name: Enable KVM
         run: |
@@ -112,7 +112,7 @@ jobs:
           profile: pixel_6
           disable-animations: true
           script: bash .github/qa/qa-check-pr.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: agentic-ci-android
@@ -132,11 +132,11 @@ jobs:
       CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
       - run: bash .github/qa/install-agent.sh
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with: { name: app-ios, path: build-in }
       - name: Boot simulator
         run: |
@@ -148,7 +148,7 @@ jobs:
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b
       - run: bash .github/qa/qa-check-pr.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: agentic-ci-ios
@@ -160,14 +160,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-      contents: write # required for gh pr comment --attach
       pull-requests: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           { pattern: "agentic-ci-*", path: artifacts, merge-multiple: false }
       - env:
-          GH_TOKEN: ${{ github.token }}
+          # GITHUB_TOKEN (ghs_) cannot upload user-attachments — the API 404s.
+          # Set repo secret AGENTIC_CI_PAT to a classic or fine-grained PAT with
+          # Contents: Read and write + Pull requests: Read and write for inline videos.
+          GH_TOKEN: ${{ secrets.AGENTIC_CI_PAT || github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           PR: ${{ github.event.pull_request.number }}
           COMMIT: ${{ github.event.pull_request.head.sha }}
@@ -181,7 +183,6 @@ jobs:
           # Free-plan video attach limit is 10MB; shrink when needed.
           MAX_BYTES=$((10 * 1024 * 1024))
           prepare_video() {
-            # $1=src $2=label → prints prepared path or nothing
             local src=$1 label=$2
             [ -f "$src" ] || return 0
             local size out nsize
@@ -200,42 +201,48 @@ jobs:
                 return 0
               fi
             fi
-            echo "::warning::${label} recording too large for inline attach (${size} bytes); link to artifacts instead" >&2
+            echo "::warning::${label} recording too large for inline attach (${size} bytes)" >&2
           }
 
           ANDROID_VID=$(prepare_video artifacts/agentic-ci-android/evidence/recording.mp4 android || true)
           IOS_VID=$(prepare_video artifacts/agentic-ci-ios/evidence/recording.mp4 ios || true)
 
-          {
-            echo "<!-- agentic-ci -->"
-            echo "## Agentic CI"
-            echo
-            echo "**Commit:** \`$short\`"
-            echo
-            echo "- **Android:** $android_v"
-            echo "- **iOS:** $ios_v"
-            echo
-            if [ -n "${ANDROID_VID:-}" ]; then
-              echo "### Android recording"
+          # Only OAuth/PAT tokens can hit uploads.github.com/user-attachments.
+          can_attach=false
+          case "$GH_TOKEN" in
+            ghp_*|github_pat_*|gho_*) can_attach=true ;;
+          esac
+
+          write_report() {
+            local with_videos=$1
+            {
+              echo "<!-- agentic-ci -->"
+              echo "## Agentic CI"
               echo
-              echo "![](${ANDROID_VID})"
+              echo "**Commit:** \`$short\`"
               echo
-            else
-              echo "_Android recording not attached — download from artifacts._"
+              echo "- **Android:** $android_v"
+              echo "- **iOS:** $ios_v"
               echo
-            fi
-            if [ -n "${IOS_VID:-}" ]; then
-              echo "### iOS recording"
-              echo
-              echo "![](${IOS_VID})"
-              echo
-            else
-              echo "_iOS recording not attached — download from artifacts._"
-              echo
-            fi
-            echo "[Download screenshots, logs, and other artifacts]($RUN_URL)"
-          } > report.md
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
+              if [ "$with_videos" = yes ] && [ -n "${ANDROID_VID:-}" ]; then
+                echo "### Android recording"
+                echo
+                echo "![](${ANDROID_VID})"
+                echo
+              fi
+              if [ "$with_videos" = yes ] && [ -n "${IOS_VID:-}" ]; then
+                echo "### iOS recording"
+                echo
+                echo "![](${IOS_VID})"
+                echo
+              fi
+              if [ "$with_videos" != yes ]; then
+                echo "_Inline recordings need repo secret \`AGENTIC_CI_PAT\` (classic/fine-grained PAT with repo write). Download videos from the run artifacts until then._"
+                echo
+              fi
+              echo "[Download screenshots, logs, and other artifacts]($RUN_URL)"
+            } > report.md
+          }
 
           # --attach cannot PATCH an existing comment; delete then recreate.
           existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
@@ -244,7 +251,22 @@ jobs:
             gh api -X DELETE "repos/$REPO/issues/comments/$existing"
           fi
 
-          attach_args=()
-          [ -n "${ANDROID_VID:-}" ] && attach_args+=(--attach "$ANDROID_VID")
-          [ -n "${IOS_VID:-}" ] && attach_args+=(--attach "$IOS_VID")
-          gh pr comment "$PR" --repo "$REPO" --body-file report.md "${attach_args[@]}"
+          if [ "$can_attach" = true ] && { [ -n "${ANDROID_VID:-}" ] || [ -n "${IOS_VID:-}" ]; }; then
+            write_report yes
+            cat report.md >> "$GITHUB_STEP_SUMMARY"
+            attach_args=()
+            [ -n "${ANDROID_VID:-}" ] && attach_args+=(--attach "$ANDROID_VID")
+            [ -n "${IOS_VID:-}" ] && attach_args+=(--attach "$IOS_VID")
+            if gh pr comment "$PR" --repo "$REPO" --body-file report.md "${attach_args[@]}"; then
+              exit 0
+            fi
+            echo "::warning::Video attach failed; posting comment without inline recordings."
+          else
+            if [ "$can_attach" != true ] && { [ -n "${ANDROID_VID:-}" ] || [ -n "${IOS_VID:-}" ]; }; then
+              echo "::warning::Skipping inline videos: GITHUB_TOKEN cannot upload attachments. Add secret AGENTIC_CI_PAT."
+            fi
+          fi
+
+          write_report no
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR" --repo "$REPO" --body-file report.md
