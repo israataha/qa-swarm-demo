@@ -16,14 +16,39 @@ qa_stop_logcat() {
     wait "$QA_LOGCAT_PID" 2>/dev/null || true
     unset QA_LOGCAT_PID
   fi
-  # Always keep a truncated crash-focused dump next to the full log.
   adb logcat -d -v threadtime \
     'AndroidRuntime:E' 'FATAL:E' 'ReactNative:E' 'ReactNativeJS:E' '*:F' \
     >"$OUT/logcat-errors.txt" 2>/dev/null || true
 }
 
+# Start screen recording only after the app is open so warm/boot dead time
+# is not in the artifact (iOS recordings were ~10m mostly waiting).
+qa_start_recording() {
+  if [ "$PLATFORM" = ios ]; then
+    xcrun simctl io booted recordVideo --codec h264 --force "$OUT/recording.mp4" &
+    QA_REC_PID=$!
+  else
+    adb shell "screenrecord --time-limit 180 /sdcard/rec.mp4" &
+    QA_REC_PID=$!
+  fi
+}
+
+qa_stop_recording() {
+  if [ "$PLATFORM" = ios ]; then
+    if [ -n "${QA_REC_PID:-}" ]; then
+      kill -INT "$QA_REC_PID" 2>/dev/null || true
+      wait "$QA_REC_PID" 2>/dev/null || true
+      unset QA_REC_PID
+    fi
+  else
+    adb shell pkill -INT screenrecord || true
+    sleep 2
+    adb pull /sdcard/rec.mp4 "$OUT/recording.mp4" || true
+  fi
+}
+
 # Cold macOS runners build the agent-device iOS runner on first doctor/open.
-# Wait for the cache before open so attempt 1 is less likely to daemon-timeout.
+# Prefer Actions cache of ~/.agent-device; this poll covers a cold miss.
 qa_warm_ios_runner() {
   [ "$PLATFORM" = ios ] || return 0
   local i
@@ -39,14 +64,38 @@ qa_warm_ios_runner() {
   echo "iOS runner cache still warming; continuing with open retries" >&2
 }
 
+# Kick off doctor/runner build in the background (overlap with sim boot).
+qa_start_ios_runner_warm() {
+  [ "$PLATFORM" = ios ] || return 0
+  mkdir -p agent-output
+  : >agent-output/doctor.log
+  ( agent-device doctor >>agent-output/doctor.log 2>&1 || true ) &
+  QA_DOCTOR_PID=$!
+  echo "started agent-device doctor warm (pid $QA_DOCTOR_PID)" >&2
+}
+
+qa_finish_ios_runner_warm() {
+  [ "$PLATFORM" = ios ] || return 0
+  if [ -n "${QA_DOCTOR_PID:-}" ]; then
+    wait "$QA_DOCTOR_PID" 2>/dev/null || true
+    unset QA_DOCTOR_PID
+  fi
+  qa_warm_ios_runner
+  export QA_IOS_PREWARMED=1
+}
+
 # Cold macOS runners often time out on the first agent-device open while the
-# daemon starts. Retry on iOS; Android usually fails for real (crash) — still
-# try once more, then leave logcat for diagnosis.
+# daemon starts. Retry on iOS; Android usually fails for real (crash).
 qa_open_app() {
   mkdir -p agent-output
   : >agent-output/open.log
-  agent-device doctor >agent-output/doctor.log 2>&1 || true
-  qa_warm_ios_runner
+
+  if [ "${QA_IOS_PREWARMED:-}" = 1 ]; then
+    qa_warm_ios_runner
+  else
+    agent-device doctor >agent-output/doctor.log 2>&1 || true
+    qa_warm_ios_runner
+  fi
 
   local max=1
   [ "$PLATFORM" = ios ] && max=5
