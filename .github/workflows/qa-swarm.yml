@@ -1,0 +1,194 @@
+name: QA Swarm
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to test and comment on (blank = test the selected ref)
+        type: string
+        default: ''
+
+concurrency:
+  group: qa-swarm-${{ inputs.pr_number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  QA_REF: ${{ inputs.pr_number && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+  AGENT: claude                          # claude | codex | cursor
+  ANDROID_APP_ID: com.example.qaswarmdemo
+  IOS_APP_ID: com.example.qaswarmdemo
+
+jobs:
+  flows:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.f.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.QA_REF }}", sparse-checkout: .github/qa }
+      - id: f
+        run: echo "list=$(ls .github/qa/flows | sed 's/\..*//' | sort -u | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.QA_REF }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+      - run: |
+          npm ci
+          npx expo prebuild --platform android --no-install
+          cd android && ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}      # baked in at build time; use staging
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-android
+          path: android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 1
+
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.QA_REF }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: |
+          npm ci
+          npx expo prebuild --platform ios --no-install
+          cd ios && pod install
+          WS=$(ls -d *.xcworkspace | head -1)
+          xcodebuild -workspace "$WS" -scheme "${WS%.xcworkspace}" -configuration Release \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
+          APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
+          mkdir -p ../build-out
+          # tar it: upload-artifact drops the executable bit
+          tar -czf ../build-out/app.tgz -C "$(dirname "$APP")" "$(basename "$APP")"
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+      - uses: actions/upload-artifact@v4
+        with: { name: app-ios, path: build-out/app.tgz, retention-days: 1 }
+
+  lane-android:
+    needs: [flows, build-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        flow: ${{ fromJSON(needs.flows.outputs.list) }}
+    env:
+      PLATFORM: android
+      FLOW: ${{ matrix.flow }}
+      APP_ID: ${{ env.ANDROID_APP_ID }}
+      # Claude Code via OpenRouter (AGENT=claude). Key: repo secret OPENROUTER_API_KEY.
+      ANTHROPIC_BASE_URL: https://openrouter.ai/api
+      ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
+      ANTHROPIC_API_KEY: ""
+      CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.QA_REF }}", sparse-checkout: .github/qa }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: bash .github/qa/install-agent.sh
+      - uses: actions/download-artifact@v4
+        with: { name: app-android, path: build-in }
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: bash .github/qa/qa-lane.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-android-${{ matrix.flow }}
+          path: agent-output
+
+  lane-ios:
+    needs: [flows, build-ios]
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        flow: ${{ fromJSON(needs.flows.outputs.list) }}
+    env:
+      PLATFORM: ios
+      FLOW: ${{ matrix.flow }}
+      APP_ID: ${{ env.IOS_APP_ID }}
+      # Claude Code via OpenRouter (AGENT=claude). Key: repo secret OPENROUTER_API_KEY.
+      ANTHROPIC_BASE_URL: https://openrouter.ai/api
+      ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
+      ANTHROPIC_API_KEY: ""
+      CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.QA_REF }}", sparse-checkout: .github/qa }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: bash .github/qa/install-agent.sh
+      - uses: actions/download-artifact@v4
+        with: { name: app-ios, path: build-in }
+      - name: Boot simulator
+        run: |
+          tar -xzf build-in/app.tgz -C build-in
+          xcrun simctl list devices available
+          # newest iOS runtime, first iPhone. Pin by name/runtime here if you want stability.
+          UDID=$(xcrun simctl list devices available -j | jq -r '
+            .devices | to_entries | map(select(.key|test("iOS"))) | sort_by(.key) | last
+            | .value | map(select(.name|startswith("iPhone"))) | first | .udid')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+      - run: bash .github/qa/qa-lane.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-ios-${{ matrix.flow }}
+          path: agent-output
+
+  report:
+    needs: [lane-android, lane-ios]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'qa-*', path: artifacts }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR: ${{ inputs.pr_number }}
+        run: |
+          {
+            echo "## QA Swarm"; echo
+            for d in artifacts/qa-*/; do
+              n=$(basename "$d")
+              v=$(head -n1 "$d/evidence/verdict.md" 2>/dev/null || echo "FAIL: no verdict")
+              echo "- **${n#qa-}:** $v"
+            done
+            echo; echo "[Screenshots, recordings, agent logs]($RUN_URL) (see Artifacts)"
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$PR" ] || gh pr comment "$PR" --repo "${{ github.repository }}" --body-file report.md

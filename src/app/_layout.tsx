@@ -1,18 +1,34 @@
-import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router';
-import * as SplashScreen from 'expo-splash-screen';
+import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
+import { SQLiteProvider, useSQLiteContext } from 'expo-sqlite';
+import { useEffect } from 'react';
 import { useColorScheme } from 'react-native';
 
-import { AnimatedSplashOverlay } from '@/components/animated-icon';
-import AppTabs from '@/components/app-tabs';
+import { getSetting, migrate } from '@/db';
+import { applyThemePreference, parseThemePreference } from '@/lib/theme-preference';
 
-SplashScreen.preventAutoHideAsync();
+/** Applies the saved theme preference once the database is ready. */
+function ThemeBoot() {
+  const db = useSQLiteContext();
+  useEffect(() => {
+    getSetting(db, 'theme').then((value) => applyThemePreference(parseThemePreference(value)));
+  }, [db]);
+  return null;
+}
 
-export default function TabLayout() {
-  const colorScheme = useColorScheme();
+export default function RootLayout() {
+  const scheme = useColorScheme();
+
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-      <AnimatedSplashOverlay />
-      <AppTabs />
-    </ThemeProvider>
+    <SQLiteProvider databaseName="habits.db" onInit={migrate}>
+      <ThemeBoot />
+      <ThemeProvider value={scheme === 'dark' ? DarkTheme : DefaultTheme}>
+        <Stack>
+          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+          <Stack.Screen name="habit/[id]" options={{ title: 'Habit' }} />
+          <Stack.Screen name="habit-form" options={{ presentation: 'modal', title: 'Habit' }} />
+          <Stack.Screen name="about" options={{ title: 'About' }} />
+        </Stack>
+      </ThemeProvider>
+    </SQLiteProvider>
   );
 }

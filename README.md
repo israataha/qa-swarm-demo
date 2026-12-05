@@ -1,56 +1,51 @@
-# Welcome to your Expo app 👋
+# Habit Tracker (QA swarm demo)
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+A small Expo app used to try the QA swarm GitHub workflow in `.github/workflows/qa-swarm.yml`. Agents drive the app on iOS and Android simulators, one lane per flow in `.github/qa/flows/`.
 
-## Get started
+- Expo SDK 58, Expo Router with native tabs, `expo-sqlite` for local storage.
+- No backend and no sign-in. A fresh install has three seeded habits, so every lane starts from the same state.
+- Bundle ID and Android package: `com.example.qaswarmdemo`.
 
-1. Install dependencies
+## Screens
 
-   ```bash
-   npm install
-   ```
+| Screen | Route |
+|---|---|
+| Today (check habits off, progress) | `src/app/(tabs)/index.tsx` |
+| Habits (list) | `src/app/(tabs)/habits.tsx` |
+| Stats | `src/app/(tabs)/stats.tsx` |
+| Settings (theme, reset) | `src/app/(tabs)/settings.tsx` |
+| Habit detail (streaks, 30-day grid, delete) | `src/app/habit/[id].tsx` |
+| Add / edit habit (modal, validation) | `src/app/habit-form.tsx` |
+| About | `src/app/about.tsx` |
 
-2. Start the app
+## Develop
 
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
-
-```bash
-npm run reset-project
+```sh
+npm install
+npx expo run:ios      # or run:android; needs Xcode / Android Studio
+npx tsc --noEmit
 ```
 
-This command will move the starter code to the **example** directory and create a blank **src/app** directory where you can start developing.
+`expo-sqlite` and the native tabs need a development build, so Expo Go is not enough.
 
-### Other setup steps
+## Run the QA swarm
 
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
+1. Push this repo to GitHub.
+2. Add the repo secret `OPENROUTER_API_KEY` (Claude Code is routed through OpenRouter). For Codex/Cursor instead, change `AGENT` and add `CODEX_API_KEY` / `CURSOR_API_KEY`.
+3. Run:
 
-## Learn more
+   ```sh
+   gh workflow run qa-swarm.yml
+   gh workflow run qa-swarm.yml -f pr_number=123
+   ```
 
-To learn more about developing your project with Expo, look at the following resources:
+Each file in `.github/qa/flows/` becomes one lane per platform. Add a flow by adding a Markdown file.
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+## Bugs to plant
 
-## Join the community
+To check that a lane really catches problems, break one thing at a time and re-run:
 
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+- `src/lib/streak.ts`: make `currentStreak` return `0`. The `complete-habit` and `habit-detail` lanes should fail.
+- `src/app/habit-form.tsx`: skip the empty-name check in `save`. `add-habit-validation` should fail.
+- `src/app/habit/[id].tsx`: delete the wrong id. `edit-delete-habit` should fail.
+- `src/app/(tabs)/settings.tsx`: skip `applyThemePreference`. `theme-toggle` should fail.

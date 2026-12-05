@@ -3,8 +3,6 @@
  * There are many other ways to style your app. For example, [Nativewind](https://www.nativewind.dev/), [Tamagui](https://tamagui.dev/), [unistyles](https://unistyl.es/), etc.
  */
 
-import '@/global.css';
-
 import { Platform } from 'react-native';
 
 export const Colors = {
@@ -60,6 +58,21 @@ export const Spacing = {
   five: 32,
   six: 64,
 } as const;
+
+export const Palette = {
+  accent: '#3c87f7',
+  danger: '#ff3b30',
+  success: '#34c759',
+} as const;
+
+export const HABIT_COLORS = [
+  { name: 'Blue', value: '#3c87f7' },
+  { name: 'Green', value: '#34c759' },
+  { name: 'Orange', value: '#ff9500' },
+  { name: 'Red', value: '#ff3b30' },
+  { name: 'Purple', value: '#af52de' },
+  { name: 'Teal', value: '#30b0c7' },
+] as const;
 
 export const BottomTabInset = Platform.select({ ios: 50, android: 80 }) ?? 0;
 export const MaxContentWidth = 800;
