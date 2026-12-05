@@ -8,6 +8,8 @@ set -euo pipefail
 QA=.github/qa
 OUT=agent-output/evidence
 mkdir -p "$OUT" agent-output
+# shellcheck source=lib.sh
+source "$QA/lib.sh"
 
 # 1. install the Release build
 if [ "$PLATFORM" = android ]; then
@@ -16,17 +18,25 @@ else
   xcrun simctl install booted build-in/*.app
 fi
 
-# 2. record the screen
+# 2. record the screen (+ Android logcat for crash diagnosis)
 if [ "$PLATFORM" = ios ]; then
   xcrun simctl io booted recordVideo --codec h264 --force "$OUT/recording.mp4" & REC=$!
 else
   adb shell "screenrecord --time-limit 180 /sdcard/rec.mp4" & REC=$!
 fi
+qa_start_logcat
 
-# 3. launch
-agent-device doctor > agent-output/doctor.log 2>&1 || true
-agent-device open "$APP_ID" --platform "$PLATFORM" > /dev/null
-sleep 5
+# 3. launch (iOS: warm/retry agent-device open on cold runners)
+if ! qa_open_app; then
+  if [ "$PLATFORM" = ios ]; then
+    kill -INT "${REC:-}" 2>/dev/null || true; wait "${REC:-}" 2>/dev/null || true
+  else
+    adb shell pkill -INT screenrecord || true; sleep 2
+    adb pull /sdcard/rec.mp4 "$OUT/recording.mp4" || true
+  fi
+  head -n1 "$OUT/verdict.md"
+  exit 1
+fi
 
 # 4. device doc for the agent
 cat > agent-output/device.md << EOF
@@ -65,13 +75,14 @@ EOF
 env -u GITHUB_TOKEN timeout 20m bash "$QA/run-agent.sh" agent-output/prompt.md \
   > agent-output/agent.log 2>&1 || true
 
-# 7. stop recording
+# 7. stop recording / logcat
 if [ "$PLATFORM" = ios ]; then
   kill -INT "$REC" 2>/dev/null || true; wait "$REC" 2>/dev/null || true
 else
   adb shell pkill -INT screenrecord || true; sleep 2
   adb pull /sdcard/rec.mp4 "$OUT/recording.mp4" || true
 fi
+qa_stop_logcat
 
 # 8. verdict (job fails unless PASS)
 [ -s "$OUT/verdict.md" ] || echo 'FAIL: The agent did not write a verdict.' > "$OUT/verdict.md"
