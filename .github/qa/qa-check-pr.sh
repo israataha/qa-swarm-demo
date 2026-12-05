@@ -72,8 +72,9 @@ EOF
 } > agent-output/prompt.md
 
 # 6. run the agent (without the GitHub token); allow reading the repo
-env -u GITHUB_TOKEN timeout 20m bash "$QA/run-agent.sh" agent-output/prompt.md \
-  > agent-output/agent.log 2>&1 || true
+# Portable timeout: macOS runners lack GNU `timeout` (that is why iOS previously
+# wrote agent.log = "timeout: No such file or directory" and never tested).
+qa_run_agent 20 agent-output/prompt.md
 
 # 7. stop recording / logcat
 if [ "$PLATFORM" = ios ]; then

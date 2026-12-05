@@ -22,6 +22,23 @@ qa_stop_logcat() {
     >"$OUT/logcat-errors.txt" 2>/dev/null || true
 }
 
+# Cold macOS runners build the agent-device iOS runner on first doctor/open.
+# Wait for the cache before open so attempt 1 is less likely to daemon-timeout.
+qa_warm_ios_runner() {
+  [ "$PLATFORM" = ios ] || return 0
+  local i
+  for i in 1 2 3 4 5 6 7 8; do
+    if grep -q 'ios-runner-cache: iOS runner artifact cached' agent-output/doctor.log 2>/dev/null; then
+      echo "iOS runner cache ready" >&2
+      return 0
+    fi
+    echo "waiting for iOS runner cache ($i/8)..." >&2
+    sleep 15
+    agent-device doctor >>agent-output/doctor.log 2>&1 || true
+  done
+  echo "iOS runner cache still warming; continuing with open retries" >&2
+}
+
 # Cold macOS runners often time out on the first agent-device open while the
 # daemon starts. Retry on iOS; Android usually fails for real (crash) — still
 # try once more, then leave logcat for diagnosis.
@@ -29,6 +46,7 @@ qa_open_app() {
   mkdir -p agent-output
   : >agent-output/open.log
   agent-device doctor >agent-output/doctor.log 2>&1 || true
+  qa_warm_ios_runner
 
   local max=1
   [ "$PLATFORM" = ios ] && max=5
@@ -76,4 +94,40 @@ qa_open_app() {
     fi
   fi
   return 0
+}
+
+# Run the agent with a wall-clock limit. macOS runners do not ship GNU timeout
+# (Android/ubuntu does), so fall back to a background + sleep killer.
+# Usage: qa_run_agent <minutes> <prompt-file>
+qa_run_agent() {
+  local minutes=${1:?}
+  local prompt=${2:?}
+  local secs=$((minutes * 60))
+  local logfile=agent-output/agent.log
+  local cmd=(env -u GITHUB_TOKEN bash "$QA/run-agent.sh" "$prompt")
+
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "${cmd[@]}" >"$logfile" 2>&1 || true
+    return 0
+  fi
+  if command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$secs" "${cmd[@]}" >"$logfile" 2>&1 || true
+    return 0
+  fi
+
+  "${cmd[@]}" >"$logfile" 2>&1 &
+  local pid=$!
+  (
+    sleep "$secs"
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "agent timed out after ${minutes}m" >>"$logfile"
+      kill "$pid" 2>/dev/null || true
+      sleep 2
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  ) &
+  local watcher=$!
+  wait "$pid" 2>/dev/null || true
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
 }

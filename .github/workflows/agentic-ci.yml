@@ -160,6 +160,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      contents: write # required for gh pr comment --attach
       pull-requests: write
     steps:
       - uses: actions/download-artifact@v4
@@ -172,9 +173,39 @@ jobs:
           COMMIT: ${{ github.event.pull_request.head.sha }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           android_v=$(head -n1 artifacts/agentic-ci-android/evidence/verdict.md 2>/dev/null || echo "FAIL: The Android check did not finish.")
           ios_v=$(head -n1 artifacts/agentic-ci-ios/evidence/verdict.md 2>/dev/null || echo "FAIL: The iOS check did not finish.")
           short=$(echo "$COMMIT" | cut -c1-7)
+
+          # Free-plan video attach limit is 10MB; shrink when needed.
+          MAX_BYTES=$((10 * 1024 * 1024))
+          prepare_video() {
+            # $1=src $2=label → prints prepared path or nothing
+            local src=$1 label=$2
+            [ -f "$src" ] || return 0
+            local size out nsize
+            size=$(wc -c <"$src" | tr -d ' ')
+            if [ "$size" -le "$MAX_BYTES" ]; then
+              printf '%s\n' "$src"
+              return 0
+            fi
+            out="artifacts/${label}-recording-small.mp4"
+            if command -v ffmpeg >/dev/null 2>&1 && \
+               ffmpeg -y -i "$src" -c:v libx264 -pix_fmt yuv420p -crf 32 -preset fast -an \
+                 -movflags +faststart "$out" >/dev/null 2>&1; then
+              nsize=$(wc -c <"$out" | tr -d ' ')
+              if [ "$nsize" -le "$MAX_BYTES" ]; then
+                printf '%s\n' "$out"
+                return 0
+              fi
+            fi
+            echo "::warning::${label} recording too large for inline attach (${size} bytes); link to artifacts instead" >&2
+          }
+
+          ANDROID_VID=$(prepare_video artifacts/agentic-ci-android/evidence/recording.mp4 android || true)
+          IOS_VID=$(prepare_video artifacts/agentic-ci-ios/evidence/recording.mp4 ios || true)
+
           {
             echo "<!-- agentic-ci -->"
             echo "## Agentic CI"
@@ -184,15 +215,36 @@ jobs:
             echo "- **Android:** $android_v"
             echo "- **iOS:** $ios_v"
             echo
-            echo "[Screenshots, recordings, agent logs]($RUN_URL) (see Artifacts)"
+            if [ -n "${ANDROID_VID:-}" ]; then
+              echo "### Android recording"
+              echo
+              echo "![](${ANDROID_VID})"
+              echo
+            else
+              echo "_Android recording not attached — download from artifacts._"
+              echo
+            fi
+            if [ -n "${IOS_VID:-}" ]; then
+              echo "### iOS recording"
+              echo
+              echo "![](${IOS_VID})"
+              echo
+            else
+              echo "_iOS recording not attached — download from artifacts._"
+              echo
+            fi
+            echo "[Download screenshots, logs, and other artifacts]($RUN_URL)"
           } > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
-          # Update the previous Agentic CI comment when present; otherwise create one.
+          # --attach cannot PATCH an existing comment; delete then recreate.
           existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
             --jq '.[] | select(.body | contains("<!-- agentic-ci -->")) | .id' | head -1)
           if [ -n "$existing" ]; then
-            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body="$(cat report.md)"
-          else
-            gh pr comment "$PR" --repo "$REPO" --body-file report.md
+            gh api -X DELETE "repos/$REPO/issues/comments/$existing"
           fi
+
+          attach_args=()
+          [ -n "${ANDROID_VID:-}" ] && attach_args+=(--attach "$ANDROID_VID")
+          [ -n "${IOS_VID:-}" ] && attach_args+=(--attach "$IOS_VID")
+          gh pr comment "$PR" --repo "$REPO" --body-file report.md "${attach_args[@]}"
