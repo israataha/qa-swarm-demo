@@ -72,7 +72,7 @@ jobs:
     timeout-minutes: 45
     env:
       PLATFORM: android
-      APP_ID: ${{ env.ANDROID_APP_ID }}
+      APP_ID: com.example.qaswarmdemo
       ANTHROPIC_BASE_URL: https://openrouter.ai/api
       ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
       ANTHROPIC_API_KEY: ""
@@ -111,7 +111,7 @@ jobs:
     timeout-minutes: 45
     env:
       PLATFORM: ios
-      APP_ID: ${{ env.IOS_APP_ID }}
+      APP_ID: com.example.qaswarmdemo
       ANTHROPIC_BASE_URL: https://openrouter.ai/api
       ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
       ANTHROPIC_API_KEY: ""
