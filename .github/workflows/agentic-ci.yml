@@ -254,11 +254,22 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
+      - name: Xcode version
+        id: xcode
+        run: echo "version=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Cache global agents
         uses: actions/cache@v4
         with:
           path: ~/.npm-global
           key: agent-npm-${{ runner.os }}-${{ hashFiles('.github/qa/install-agent.sh') }}-${{ env.AGENT }}
+
+      # Persists agent-device's compiled Apple runner (~4m cold). Biggest iOS check win.
+      - name: Cache agent-device iOS runner
+        uses: actions/cache@v4
+        with:
+          path: ~/.agent-device
+          key: agent-device-${{ runner.os }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('.github/qa/install-agent.sh') }}
 
       - name: npm global prefix
         run: |
@@ -270,15 +281,9 @@ jobs:
       - run: bash .github/qa/install-agent.sh
       - uses: actions/download-artifact@v7
         with: { name: app-ios, path: build-in }
-      - name: Boot simulator
-        run: |
-          tar -xzf build-in/app.tgz -C build-in
-          xcrun simctl list devices available
-          UDID=$(xcrun simctl list devices available -j | jq -r '
-            .devices | to_entries | map(select(.key|test("iOS"))) | sort_by(.key) | last
-            | .value | map(select(.name|startswith("iPhone"))) | first | .udid')
-          xcrun simctl boot "$UDID"
-          xcrun simctl bootstatus "$UDID" -b
+      # Boots sim while warming agent-device Apple runner in parallel.
+      - name: Boot simulator + warm agent-device
+        run: bash .github/qa/boot-ios.sh
       - run: bash .github/qa/qa-check-pr.sh
       - uses: actions/upload-artifact@v6
         if: always()
