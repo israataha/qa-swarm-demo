@@ -175,6 +175,7 @@ jobs:
       PLATFORM: android
       FLOW: ${{ matrix.flow }}
       APP_ID: com.example.qaswarmdemo
+      # Claude Code via OpenRouter (AGENT=claude). Key: repo secret OPENROUTER_API_KEY.
       ANTHROPIC_BASE_URL: https://openrouter.ai/api
       ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
       ANTHROPIC_API_KEY: ""
@@ -262,6 +263,7 @@ jobs:
       PLATFORM: ios
       FLOW: ${{ matrix.flow }}
       APP_ID: com.example.qaswarmdemo
+      # Claude Code via OpenRouter (AGENT=claude). Key: repo secret OPENROUTER_API_KEY.
       ANTHROPIC_BASE_URL: https://openrouter.ai/api
       ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
       ANTHROPIC_API_KEY: ""
