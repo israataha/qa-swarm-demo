@@ -6,7 +6,7 @@ on:
       pr_number:
         description: PR number to test and comment on (blank = test the selected ref)
         type: string
-        default: ''
+        default: ""
 
 concurrency:
   group: qa-swarm-${{ inputs.pr_number || github.ref }}
@@ -17,7 +17,7 @@ permissions:
 
 env:
   QA_REF: ${{ inputs.pr_number && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
-  AGENT: claude                          # claude | codex | cursor
+  AGENT: claude # claude | codex | cursor
   ANDROID_APP_ID: com.example.qaswarmdemo
   IOS_APP_ID: com.example.qaswarmdemo
 
@@ -42,12 +42,15 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
-      - run: |
-          npm ci
-          npx expo prebuild --platform android --no-install
-          cd android && ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
+      - name: Install dependencies
+        run: npm ci
+      - name: Expo prebuild (Android)
+        run: npx expo prebuild --platform android --no-install
+      - name: Gradle assembleRelease
+        working-directory: android
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
         env:
-          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}      # baked in at build time; use staging
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
       - uses: actions/upload-artifact@v4
         with:
           name: app-android
@@ -61,20 +64,31 @@ jobs:
         with: { ref: "${{ env.QA_REF }}" }
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
-      - run: |
-          npm ci
-          npx expo prebuild --platform ios --no-install
-          cd ios && pod install
+      - name: Install dependencies
+        run: npm ci
+      - name: Expo prebuild (iOS)
+        run: npx expo prebuild --platform ios --no-install
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+      - name: CocoaPods install
+        working-directory: ios
+        run: pod install
+      - name: Xcode build (Release simulator)
+        working-directory: ios
+        run: |
           WS=$(ls -d *.xcworkspace | head -1)
           xcodebuild -workspace "$WS" -scheme "${WS%.xcworkspace}" -configuration Release \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+      - name: Package .app for artifact upload
+        working-directory: ios
+        run: |
           APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
           mkdir -p ../build-out
           # tar it: upload-artifact drops the executable bit
           tar -czf ../build-out/app.tgz -C "$(dirname "$APP")" "$(basename "$APP")"
-        env:
-          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
       - uses: actions/upload-artifact@v4
         with: { name: app-ios, path: build-out/app.tgz, retention-days: 1 }
 
@@ -175,7 +189,7 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/download-artifact@v4
-        with: { pattern: 'qa-*', path: artifacts }
+        with: { pattern: "qa-*", path: artifacts }
       - env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
