@@ -6,7 +6,7 @@ on:
       pr_number:
         description: PR number to test and comment on (blank = test the selected ref)
         type: string
-        default: ''
+        default: ""
 
 concurrency:
   group: qa-swarm-${{ inputs.pr_number || github.ref }}
@@ -17,9 +17,13 @@ permissions:
 
 env:
   QA_REF: ${{ inputs.pr_number && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
-  AGENT: claude                          # claude | codex | cursor
+  AGENT: claude # claude | codex | cursor
   ANDROID_APP_ID: com.example.qaswarmdemo
   IOS_APP_ID: com.example.qaswarmdemo
+  AVD_API: "34"
+  AVD_TARGET: google_apis
+  AVD_ARCH: x86_64
+  AVD_PROFILE: pixel_6
 
 jobs:
   flows:
@@ -27,7 +31,7 @@ jobs:
     outputs:
       list: ${{ steps.f.outputs.list }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { ref: "${{ env.QA_REF }}", sparse-checkout: .github/qa }
       - id: f
         run: echo "list=$(ls .github/qa/flows | sed 's/\..*//' | sort -u | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
@@ -35,47 +39,128 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { ref: "${{ env.QA_REF }}" }
-      - uses: actions/setup-node@v4
+
+      - name: Restore built APK
+        id: apk-cache
+        uses: actions/cache@v4
+        with:
+          path: build-out/app-release.apk
+          key: android-apk-${{ hashFiles('package-lock.json', 'app.json', 'src/**', 'assets/**') }}-${{ env.AVD_ARCH }}-api${{ vars.QA_API_URL }}
+
+      - name: Setup Node
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
-      - uses: actions/setup-java@v4
+
+      - name: Setup Java
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
-      - uses: gradle/actions/setup-gradle@v4
-      - run: |
-          npm ci
-          npx expo prebuild --platform android --no-install
-          cd android && ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
+
+      - name: Setup Gradle
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Install dependencies
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Expo prebuild (Android)
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Gradle assembleRelease
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        working-directory: android
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
         env:
-          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}      # baked in at build time; use staging
-      - uses: actions/upload-artifact@v4
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+
+      - name: Stage APK
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build-out
+          cp android/app/build/outputs/apk/release/app-release.apk build-out/app-release.apk
+
+      - uses: actions/upload-artifact@v6
         with:
           name: app-android
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: build-out/app-release.apk
           retention-days: 1
 
   build-ios:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { ref: "${{ env.QA_REF }}" }
-      - uses: actions/setup-node@v4
+
+      - name: Xcode version
+        id: xcode
+        run: echo "version=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore built .app
+        id: app-cache
+        uses: actions/cache@v4
+        with:
+          path: build-out/app.tgz
+          key: ios-app-${{ steps.xcode.outputs.version }}-${{ hashFiles('package-lock.json', 'app.json', 'src/**', 'assets/**') }}-api${{ vars.QA_API_URL }}
+
+      - name: Setup Node
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
-      - run: |
-          npm ci
-          npx expo prebuild --platform ios --no-install
-          cd ios && pod install
+
+      - name: Install dependencies
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Expo prebuild (iOS)
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        run: npx expo prebuild --platform ios --no-install
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+
+      - name: CocoaPods cache
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos
+            ios/Pods
+            ios/Podfile.lock
+          key: cocoapods-${{ runner.os }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('package-lock.json', 'app.json') }}
+          restore-keys: |
+            cocoapods-${{ runner.os }}-${{ steps.xcode.outputs.version }}-
+            cocoapods-${{ runner.os }}-
+
+      - name: CocoaPods install
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        working-directory: ios
+        run: pod install
+
+      - name: Xcode build (Release simulator)
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        working-directory: ios
+        run: |
           WS=$(ls -d *.xcworkspace | head -1)
           xcodebuild -workspace "$WS" -scheme "${WS%.xcworkspace}" -configuration Release \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
-          APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
-          mkdir -p ../build-out
-          # tar it: upload-artifact drops the executable bit
-          tar -czf ../build-out/app.tgz -C "$(dirname "$APP")" "$(basename "$APP")"
         env:
           EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
-      - uses: actions/upload-artifact@v4
+
+      - name: Package .app for artifact upload
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        working-directory: ios
+        run: |
+          APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
+          mkdir -p ../build-out
+          tar -czf ../build-out/app.tgz -C "$(dirname "$APP")" "$(basename "$APP")"
+
+      - uses: actions/upload-artifact@v6
         with: { name: app-ios, path: build-out/app.tgz, retention-days: 1 }
 
   lane-android:
@@ -97,27 +182,70 @@ jobs:
       CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { ref: "${{ env.QA_REF }}", sparse-checkout: .github/qa }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Cache global agents
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm-global
+          key: agent-npm-${{ runner.os }}-${{ hashFiles('.github/qa/install-agent.sh') }}-${{ env.AGENT }}
+
+      - name: npm global prefix
+        run: |
+          mkdir -p "$HOME/.npm-global"
+          npm config set prefix "$HOME/.npm-global"
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          echo "PATH=$HOME/.npm-global/bin:$PATH" >> "$GITHUB_ENV"
+
       - run: bash .github/qa/install-agent.sh
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with: { name: app-android, path: build-in }
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+
+      - name: AVD cache
+        uses: actions/cache@v4
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ env.AVD_API }}-${{ env.AVD_TARGET }}-${{ env.AVD_ARCH }}-${{ env.AVD_PROFILE }}
+
+      - name: Create AVD snapshot
+        if: steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ env.AVD_API }}
+          target: ${{ env.AVD_TARGET }}
+          arch: ${{ env.AVD_ARCH }}
+          profile: ${{ env.AVD_PROFILE }}
+          force-avd-creation: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: echo "Generated AVD snapshot for caching."
+
       - uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
+          api-level: ${{ env.AVD_API }}
+          target: ${{ env.AVD_TARGET }}
+          arch: ${{ env.AVD_ARCH }}
+          profile: ${{ env.AVD_PROFILE }}
+          force-avd-creation: false
           disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash .github/qa/qa-lane.sh
-      - uses: actions/upload-artifact@v4
+
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: qa-android-${{ matrix.flow }}
@@ -142,25 +270,43 @@ jobs:
       CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { ref: "${{ env.QA_REF }}", sparse-checkout: .github/qa }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: bash .github/qa/install-agent.sh
-      - uses: actions/download-artifact@v4
-        with: { name: app-ios, path: build-in }
-      - name: Boot simulator
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Xcode version
+        id: xcode
+        run: echo "version=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache global agents
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm-global
+          key: agent-npm-${{ runner.os }}-${{ hashFiles('.github/qa/install-agent.sh') }}-${{ env.AGENT }}
+
+      - name: Cache agent-device iOS runner
+        uses: actions/cache@v4
+        with:
+          path: ~/.agent-device
+          key: agent-device-${{ runner.os }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('.github/qa/install-agent.sh') }}
+
+      - name: npm global prefix
         run: |
-          tar -xzf build-in/app.tgz -C build-in
-          xcrun simctl list devices available
-          # newest iOS runtime, first iPhone. Pin by name/runtime here if you want stability.
-          UDID=$(xcrun simctl list devices available -j | jq -r '
-            .devices | to_entries | map(select(.key|test("iOS"))) | sort_by(.key) | last
-            | .value | map(select(.name|startswith("iPhone"))) | first | .udid')
-          xcrun simctl boot "$UDID"
-          xcrun simctl bootstatus "$UDID" -b
+          mkdir -p "$HOME/.npm-global"
+          npm config set prefix "$HOME/.npm-global"
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          echo "PATH=$HOME/.npm-global/bin:$PATH" >> "$GITHUB_ENV"
+
+      - run: bash .github/qa/install-agent.sh
+      - uses: actions/download-artifact@v7
+        with: { name: app-ios, path: build-in }
+      - name: Boot simulator + warm agent-device
+        run: bash .github/qa/boot-ios.sh
       - run: bash .github/qa/qa-lane.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: qa-ios-${{ matrix.flow }}
@@ -174,8 +320,8 @@ jobs:
       actions: read
       pull-requests: write
     steps:
-      - uses: actions/download-artifact@v4
-        with: { pattern: 'qa-*', path: artifacts }
+      - uses: actions/download-artifact@v7
+        with: { pattern: "qa-*", path: artifacts }
       - env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

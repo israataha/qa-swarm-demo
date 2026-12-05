@@ -18,51 +18,138 @@ env:
   IOS_APP_ID: com.example.qaswarmdemo
   PR_TITLE: ${{ github.event.pull_request.title }}
   PR_BODY: ${{ github.event.pull_request.body || 'The pull request has no description.' }}
+  # Emulator pin — keep in sync with AVD cache key + android-emulator-runner inputs
+  AVD_API: "34"
+  AVD_TARGET: google_apis
+  AVD_ARCH: x86_64
+  AVD_PROFILE: pixel_6
 
 jobs:
   build-android:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+
+      - name: Restore built APK
+        id: apk-cache
+        uses: actions/cache@v4
+        with:
+          path: build-out/app-release.apk
+          key: android-apk-${{ hashFiles('package-lock.json', 'app.json', 'src/**', 'assets/**') }}-${{ env.AVD_ARCH }}-api${{ vars.QA_API_URL }}
+
+      - name: Setup build toolchain
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
-      - uses: actions/setup-java@v4
+
+      - name: Setup Java
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
-      - uses: gradle/actions/setup-gradle@v4
-      - run: |
-          npm ci
-          npx expo prebuild --platform android --no-install
-          cd android && ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
+
+      - name: Setup Gradle
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Install dependencies
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Expo prebuild (Android)
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Gradle assembleRelease
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        working-directory: android
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
         env:
           EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
-      - uses: actions/upload-artifact@v4
+
+      - name: Stage APK
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build-out
+          cp android/app/build/outputs/apk/release/app-release.apk build-out/app-release.apk
+
+      - uses: actions/upload-artifact@v6
         with:
           name: app-android
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: build-out/app-release.apk
           retention-days: 1
 
   build-ios:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+
+      - name: Xcode version
+        id: xcode
+        run: echo "version=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore built .app
+        id: app-cache
+        uses: actions/cache@v4
+        with:
+          path: build-out/app.tgz
+          key: ios-app-${{ steps.xcode.outputs.version }}-${{ hashFiles('package-lock.json', 'app.json', 'src/**', 'assets/**') }}-api${{ vars.QA_API_URL }}
+
+      - name: Setup Node
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm }
-      - run: |
-          npm ci
-          npx expo prebuild --platform ios --no-install
-          cd ios && pod install
+
+      - name: Install dependencies
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Expo prebuild (iOS)
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        run: npx expo prebuild --platform ios --no-install
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+
+      - name: CocoaPods cache
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos
+            ios/Pods
+            ios/Podfile.lock
+          key: cocoapods-${{ runner.os }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('package-lock.json', 'app.json') }}
+          restore-keys: |
+            cocoapods-${{ runner.os }}-${{ steps.xcode.outputs.version }}-
+            cocoapods-${{ runner.os }}-
+
+      - name: CocoaPods install
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        working-directory: ios
+        run: pod install
+
+      - name: Xcode build (Release simulator)
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        working-directory: ios
+        run: |
           WS=$(ls -d *.xcworkspace | head -1)
           xcodebuild -workspace "$WS" -scheme "${WS%.xcworkspace}" -configuration Release \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+
+      - name: Package .app for artifact upload
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        working-directory: ios
+        run: |
           APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
           mkdir -p ../build-out
           tar -czf ../build-out/app.tgz -C "$(dirname "$APP")" "$(basename "$APP")"
-        env:
-          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
-      - uses: actions/upload-artifact@v4
+
+      - uses: actions/upload-artifact@v6
         with: { name: app-ios, path: build-out/app.tgz, retention-days: 1 }
 
   check-android:
@@ -79,26 +166,69 @@ jobs:
       CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Cache global agents
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm-global
+          key: agent-npm-${{ runner.os }}-${{ hashFiles('.github/qa/install-agent.sh') }}-${{ env.AGENT }}
+
+      - name: npm global prefix
+        run: |
+          mkdir -p "$HOME/.npm-global"
+          npm config set prefix "$HOME/.npm-global"
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          echo "PATH=$HOME/.npm-global/bin:$PATH" >> "$GITHUB_ENV"
+
       - run: bash .github/qa/install-agent.sh
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with: { name: app-android, path: build-in }
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+
+      - name: AVD cache
+        uses: actions/cache@v4
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ env.AVD_API }}-${{ env.AVD_TARGET }}-${{ env.AVD_ARCH }}-${{ env.AVD_PROFILE }}
+
+      - name: Create AVD snapshot
+        if: steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ env.AVD_API }}
+          target: ${{ env.AVD_TARGET }}
+          arch: ${{ env.AVD_ARCH }}
+          profile: ${{ env.AVD_PROFILE }}
+          force-avd-creation: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: echo "Generated AVD snapshot for caching."
+
       - uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
+          api-level: ${{ env.AVD_API }}
+          target: ${{ env.AVD_TARGET }}
+          arch: ${{ env.AVD_ARCH }}
+          profile: ${{ env.AVD_PROFILE }}
+          force-avd-creation: false
           disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash .github/qa/qa-check-pr.sh
-      - uses: actions/upload-artifact@v4
+
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: agentic-ci-android
@@ -118,23 +248,44 @@ jobs:
       CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: bash .github/qa/install-agent.sh
-      - uses: actions/download-artifact@v4
-        with: { name: app-ios, path: build-in }
-      - name: Boot simulator
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Xcode version
+        id: xcode
+        run: echo "version=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache global agents
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm-global
+          key: agent-npm-${{ runner.os }}-${{ hashFiles('.github/qa/install-agent.sh') }}-${{ env.AGENT }}
+
+      # Persists agent-device's compiled Apple runner (~4m cold). Biggest iOS check win.
+      - name: Cache agent-device iOS runner
+        uses: actions/cache@v4
+        with:
+          path: ~/.agent-device
+          key: agent-device-${{ runner.os }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('.github/qa/install-agent.sh') }}
+
+      - name: npm global prefix
         run: |
-          tar -xzf build-in/app.tgz -C build-in
-          xcrun simctl list devices available
-          UDID=$(xcrun simctl list devices available -j | jq -r '
-            .devices | to_entries | map(select(.key|test("iOS"))) | sort_by(.key) | last
-            | .value | map(select(.name|startswith("iPhone"))) | first | .udid')
-          xcrun simctl boot "$UDID"
-          xcrun simctl bootstatus "$UDID" -b
+          mkdir -p "$HOME/.npm-global"
+          npm config set prefix "$HOME/.npm-global"
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          echo "PATH=$HOME/.npm-global/bin:$PATH" >> "$GITHUB_ENV"
+
+      - run: bash .github/qa/install-agent.sh
+      - uses: actions/download-artifact@v7
+        with: { name: app-ios, path: build-in }
+      # Boots sim while warming agent-device Apple runner in parallel.
+      - name: Boot simulator + warm agent-device
+        run: bash .github/qa/boot-ios.sh
       - run: bash .github/qa/qa-check-pr.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: agentic-ci-ios
@@ -148,36 +299,111 @@ jobs:
       actions: read
       pull-requests: write
     steps:
-      - uses: actions/download-artifact@v4
-        with: { pattern: 'agentic-ci-*', path: artifacts, merge-multiple: false }
+      - uses: actions/download-artifact@v7
+        with:
+          { pattern: "agentic-ci-*", path: artifacts, merge-multiple: false }
       - env:
-          GH_TOKEN: ${{ github.token }}
+          # GITHUB_TOKEN (ghs_) cannot upload user-attachments — the API 404s.
+          # Set repo secret AGENTIC_CI_PAT to a classic or fine-grained PAT with
+          # Contents: Read and write + Pull requests: Read and write for inline videos.
+          GH_TOKEN: ${{ secrets.AGENTIC_CI_PAT || github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           PR: ${{ github.event.pull_request.number }}
           COMMIT: ${{ github.event.pull_request.head.sha }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           android_v=$(head -n1 artifacts/agentic-ci-android/evidence/verdict.md 2>/dev/null || echo "FAIL: The Android check did not finish.")
           ios_v=$(head -n1 artifacts/agentic-ci-ios/evidence/verdict.md 2>/dev/null || echo "FAIL: The iOS check did not finish.")
           short=$(echo "$COMMIT" | cut -c1-7)
-          {
-            echo "<!-- agentic-ci -->"
-            echo "## Agentic CI"
-            echo
-            echo "**Commit:** \`$short\`"
-            echo
-            echo "- **Android:** $android_v"
-            echo "- **iOS:** $ios_v"
-            echo
-            echo "[Screenshots, recordings, agent logs]($RUN_URL) (see Artifacts)"
-          } > report.md
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
 
-          # Update the previous Agentic CI comment when present; otherwise create one.
+          # Free-plan video attach limit is 10MB; shrink when needed.
+          MAX_BYTES=$((10 * 1024 * 1024))
+          prepare_video() {
+            local src=$1 label=$2
+            [ -f "$src" ] || return 0
+            local size out nsize
+            size=$(wc -c <"$src" | tr -d ' ')
+            if [ "$size" -le "$MAX_BYTES" ]; then
+              printf '%s\n' "$src"
+              return 0
+            fi
+            out="artifacts/${label}-recording-small.mp4"
+            if command -v ffmpeg >/dev/null 2>&1 && \
+               ffmpeg -y -i "$src" -c:v libx264 -pix_fmt yuv420p -crf 32 -preset fast -an \
+                 -movflags +faststart "$out" >/dev/null 2>&1; then
+              nsize=$(wc -c <"$out" | tr -d ' ')
+              if [ "$nsize" -le "$MAX_BYTES" ]; then
+                printf '%s\n' "$out"
+                return 0
+              fi
+            fi
+            echo "::warning::${label} recording too large for inline attach (${size} bytes)" >&2
+          }
+
+          ANDROID_VID=$(prepare_video artifacts/agentic-ci-android/evidence/recording.mp4 android || true)
+          IOS_VID=$(prepare_video artifacts/agentic-ci-ios/evidence/recording.mp4 ios || true)
+
+          # Only OAuth/PAT tokens can hit uploads.github.com/user-attachments.
+          can_attach=false
+          case "$GH_TOKEN" in
+            ghp_*|github_pat_*|gho_*) can_attach=true ;;
+          esac
+
+          write_report() {
+            local with_videos=$1
+            {
+              echo "<!-- agentic-ci -->"
+              echo "## Agentic CI"
+              echo
+              echo "**Commit:** \`$short\`"
+              echo
+              echo "- **Android:** $android_v"
+              echo "- **iOS:** $ios_v"
+              echo
+              if [ "$with_videos" = yes ] && [ -n "${ANDROID_VID:-}" ]; then
+                echo "### Android recording"
+                echo
+                echo "![](${ANDROID_VID})"
+                echo
+              fi
+              if [ "$with_videos" = yes ] && [ -n "${IOS_VID:-}" ]; then
+                echo "### iOS recording"
+                echo
+                echo "![](${IOS_VID})"
+                echo
+              fi
+              if [ "$with_videos" != yes ]; then
+                echo "_Inline recordings need repo secret \`AGENTIC_CI_PAT\` (classic/fine-grained PAT with repo write). Download videos from the run artifacts until then._"
+                echo
+              fi
+              echo "[Download screenshots, logs, and other artifacts]($RUN_URL)"
+            } > report.md
+          }
+
+          # --attach cannot PATCH an existing comment; delete then recreate.
           existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
             --jq '.[] | select(.body | contains("<!-- agentic-ci -->")) | .id' | head -1)
           if [ -n "$existing" ]; then
-            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body="$(cat report.md)"
-          else
-            gh pr comment "$PR" --repo "$REPO" --body-file report.md
+            gh api -X DELETE "repos/$REPO/issues/comments/$existing"
           fi
+
+          if [ "$can_attach" = true ] && { [ -n "${ANDROID_VID:-}" ] || [ -n "${IOS_VID:-}" ]; }; then
+            write_report yes
+            cat report.md >> "$GITHUB_STEP_SUMMARY"
+            attach_args=()
+            [ -n "${ANDROID_VID:-}" ] && attach_args+=(--attach "$ANDROID_VID")
+            [ -n "${IOS_VID:-}" ] && attach_args+=(--attach "$IOS_VID")
+            if gh pr comment "$PR" --repo "$REPO" --body-file report.md "${attach_args[@]}"; then
+              exit 0
+            fi
+            echo "::warning::Video attach failed; posting comment without inline recordings."
+          else
+            if [ "$can_attach" != true ] && { [ -n "${ANDROID_VID:-}" ] || [ -n "${IOS_VID:-}" ]; }; then
+              echo "::warning::Skipping inline videos: GITHUB_TOKEN cannot upload attachments. Add secret AGENTIC_CI_PAT."
+            fi
+          fi
+
+          write_report no
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR" --repo "$REPO" --body-file report.md

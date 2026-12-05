@@ -20,8 +20,20 @@ export default function TodayScreen() {
   const completedCount = scheduled.filter((h) => done.get(h.id)?.has(key)).length;
   const progress = scheduled.length === 0 ? 0 : completedCount / scheduled.length;
 
+  const allDone = scheduled.length > 0 && completedCount === scheduled.length;
+  const hasIncomplete = scheduled.some((h) => !done.get(h.id)?.has(key));
+
   async function toggle(habit: Habit, isDone: boolean) {
     await setCompleted(db, habit.id, key, !isDone);
+    await reload();
+  }
+
+  async function completeAll() {
+    for (const habit of scheduled) {
+      if (!done.get(habit.id)?.has(key)) {
+        await setCompleted(db, habit.id, key, true);
+      }
+    }
     await reload();
   }
 
@@ -40,6 +52,15 @@ export default function TodayScreen() {
           <View style={styles.track}>
             <View style={[styles.fill, { width: `${Math.round(progress * 100)}%` }]} />
           </View>
+        </ThemedView>
+      )}
+
+      {loaded && allDone && (
+        <ThemedView type="backgroundElement" style={styles.celebration} accessibilityRole="summary">
+          <ThemedText type="smallBold">All done for today!</ThemedText>
+          <ThemedText type="small" themeColor="textSecondary">
+            Every habit on your list is checked off.
+          </ThemedText>
         </ThemedView>
       )}
 
@@ -81,13 +102,21 @@ export default function TodayScreen() {
         );
       })}
 
-      <Button label="Add habit" onPress={() => router.push('/habit-form')} />
+      {hasIncomplete && <Button label="Complete all" onPress={completeAll} />}
+      <Button label="Add habit" variant="secondary" onPress={() => router.push('/habit-form')} />
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
   progressCard: { padding: Spacing.three, borderRadius: 16, gap: Spacing.two },
+  celebration: {
+    padding: Spacing.three,
+    borderRadius: 16,
+    gap: Spacing.one,
+    borderWidth: 2,
+    borderColor: Palette.success,
+  },
   track: { height: 8, borderRadius: 4, backgroundColor: '#8884', overflow: 'hidden' },
   fill: { height: 8, backgroundColor: Palette.success },
   row: {
