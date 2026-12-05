@@ -1,0 +1,183 @@
+name: Agentic CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+concurrency:
+  group: agentic-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  AGENT: claude
+  ANDROID_APP_ID: com.example.qaswarmdemo
+  IOS_APP_ID: com.example.qaswarmdemo
+  PR_TITLE: ${{ github.event.pull_request.title }}
+  PR_BODY: ${{ github.event.pull_request.body || 'The pull request has no description.' }}
+
+jobs:
+  build-android:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+      - run: |
+          npm ci
+          npx expo prebuild --platform android --no-install
+          cd android && ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-android
+          path: android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 1
+
+  build-ios:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: |
+          npm ci
+          npx expo prebuild --platform ios --no-install
+          cd ios && pod install
+          WS=$(ls -d *.xcworkspace | head -1)
+          xcodebuild -workspace "$WS" -scheme "${WS%.xcworkspace}" -configuration Release \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
+          APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
+          mkdir -p ../build-out
+          tar -czf ../build-out/app.tgz -C "$(dirname "$APP")" "$(basename "$APP")"
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.QA_API_URL }}
+      - uses: actions/upload-artifact@v4
+        with: { name: app-ios, path: build-out/app.tgz, retention-days: 1 }
+
+  check-android:
+    if: ${{ !github.event.pull_request.draft }}
+    needs: [build-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PLATFORM: android
+      APP_ID: ${{ env.ANDROID_APP_ID }}
+      ANTHROPIC_BASE_URL: https://openrouter.ai/api
+      ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
+      ANTHROPIC_API_KEY: ""
+      CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: bash .github/qa/install-agent.sh
+      - uses: actions/download-artifact@v4
+        with: { name: app-android, path: build-in }
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: bash .github/qa/qa-check-pr.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agentic-ci-android
+          path: agent-output
+
+  check-ios:
+    if: ${{ !github.event.pull_request.draft }}
+    needs: [build-ios]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      PLATFORM: ios
+      APP_ID: ${{ env.IOS_APP_ID }}
+      ANTHROPIC_BASE_URL: https://openrouter.ai/api
+      ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
+      ANTHROPIC_API_KEY: ""
+      CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: bash .github/qa/install-agent.sh
+      - uses: actions/download-artifact@v4
+        with: { name: app-ios, path: build-in }
+      - name: Boot simulator
+        run: |
+          tar -xzf build-in/app.tgz -C build-in
+          xcrun simctl list devices available
+          UDID=$(xcrun simctl list devices available -j | jq -r '
+            .devices | to_entries | map(select(.key|test("iOS"))) | sort_by(.key) | last
+            | .value | map(select(.name|startswith("iPhone"))) | first | .udid')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+      - run: bash .github/qa/qa-check-pr.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agentic-ci-ios
+          path: agent-output
+
+  comment:
+    needs: [check-android, check-ios]
+    if: ${{ always() && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'agentic-ci-*', path: artifacts, merge-multiple: false }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR: ${{ github.event.pull_request.number }}
+          COMMIT: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          android_v=$(head -n1 artifacts/agentic-ci-android/evidence/verdict.md 2>/dev/null || echo "FAIL: The Android check did not finish.")
+          ios_v=$(head -n1 artifacts/agentic-ci-ios/evidence/verdict.md 2>/dev/null || echo "FAIL: The iOS check did not finish.")
+          short=$(echo "$COMMIT" | cut -c1-7)
+          {
+            echo "<!-- agentic-ci -->"
+            echo "## Agentic CI"
+            echo
+            echo "**Commit:** \`$short\`"
+            echo
+            echo "- **Android:** $android_v"
+            echo "- **iOS:** $ios_v"
+            echo
+            echo "[Screenshots, recordings, agent logs]($RUN_URL) (see Artifacts)"
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+          # Update the previous Agentic CI comment when present; otherwise create one.
+          existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | contains("<!-- agentic-ci -->")) | .id' | head -1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body="$(cat report.md)"
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file report.md
+          fi
